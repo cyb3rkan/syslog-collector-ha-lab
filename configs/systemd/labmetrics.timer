@@ -1,0 +1,8 @@
+[Unit]
+Description=labmetrics her 60 saniyede
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

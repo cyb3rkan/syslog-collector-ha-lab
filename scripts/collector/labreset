@@ -1,0 +1,11 @@
+#!/bin/bash
+# labreset - olcum dosyalarini sifirlar.
+# Dosyayi silmez, yerinde bosaltir (truncate): rsyslog acik tuttugu tanitici
+# ile ayni inode'a yazmaya devam eder. Silip yeniden olusturmak, rsyslog'un
+# silinmis inode'a yazmasina ve yeni dosyanin sessizce bos kalmasina yol acar.
+for F in /var/log/lab/received.log /var/log/lab/alarms.log; do
+    [ -e "$F" ] || install -o syslog -g adm -m 640 /dev/null "$F"
+    truncate -s 0 "$F"
+done
+rm -f /var/lib/labwatch/metrics.offset
+echo "sifirlandi: received.log + alarms.log"

@@ -1,0 +1,4 @@
+# /etc/default/labwatch  (col-a) - col-b'de LABWATCH_PEER=10.10.10.20
+LABWATCH_PEER=10.10.10.21
+# 1 = sadece tespit ve alarm, 0 = otomatik mudahale acik
+LABWATCH_DRYRUN=0

@@ -1,0 +1,5 @@
+[Unit]
+Description=Collector hacim metrigi
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/labmetrics

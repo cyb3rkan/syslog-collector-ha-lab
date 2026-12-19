@@ -1,0 +1,19 @@
+# TLS: üretilen anahtar ve sertifikalar repoya girmez
+tls-out/
+*.key
+*.crt
+*.csr
+*.srl
+*.pem
+*.p12
+*.pfx
+
+# Lab çıktıları
+*.log
+*.pcap
+received*.txt
+
+# Editör / OS
+.DS_Store
+Thumbs.db
+*.swp

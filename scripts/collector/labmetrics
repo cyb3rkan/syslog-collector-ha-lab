@@ -1,0 +1,125 @@
+#!/bin/bash
+# labmetrics v2 - collector hacim/cesitlilik metrigi ve anomali tespiti
+# DENEYSEL: v2 siniflandirmasinin son test kosusu tamamlanmadi (bkz. docs/).
+#
+# v1'den fark: kaynak cesitliligi artik gonderen adresinden (%fromhost-ip%)
+# degil, MESAJ GOVDESINDEN cikariliyor. Gerekcesi: bir firewall binlerce
+# farkli kaynaga ait olayi tek bir adresten gonderir; gonderen adresi
+# cesitlilik olcmek icin gecerli bir sinyal degildir.
+#
+# Ayarlar: /etc/default/labwatch
+# Durum  : /var/lib/labwatch/
+# Cikti  : /var/log/lab/metrics.log
+
+set -uo pipefail
+
+[ -r /etc/default/labwatch ] && . /etc/default/labwatch
+
+PEER="${LABWATCH_PEER:-}"
+HIST_LEN="${LABMETRICS_HIST:-10}"
+SPIKE_FACTOR="${LABMETRICS_FACTOR:-3}"
+MIN_COUNT="${LABMETRICS_MIN:-200}"
+REPEAT_LIMIT="${LABMETRICS_REPEAT:-70}"    # tek sablonun yuzde payi esigi
+SRC_LIMIT="${LABMETRICS_SRC:-100}"         # govdedeki benzersiz IP esigi
+
+SRC=/var/log/lab/received.log
+OUT=/var/log/lab/metrics.log
+STATE_DIR=/var/lib/labwatch
+OFFSET=$STATE_DIR/metrics.offset
+HIST=$STATE_DIR/metrics.hist
+CHUNK=/tmp/labmetrics.chunk
+
+mkdir -p "$STATE_DIR"
+touch "$HIST"
+HOST=$(hostname)
+TS=$(date --iso-8601=seconds)
+
+alarm() {
+    local sev="$1" code="$2" msg="$3"
+    local line="$TS host=$HOST sev=$sev code=$code msg=\"$msg\""
+    echo "$line" >> "$OUT"
+    case "$sev" in
+        KRITIK) logger -t labwatch -p daemon.err     "$line" ;;
+        *)      logger -t labwatch -p daemon.warning "$line" ;;
+    esac
+    if [ -n "$PEER" ]; then
+        (echo "<27>labwatch: $line" > "/dev/udp/$PEER/514") 2>/dev/null || true
+    fi
+}
+
+# ---------------------------------------------------------- yeni veri
+[ -e "$SRC" ] || exit 0
+CUR=$(stat -c %s "$SRC")
+LAST=$(cat "$OFFSET" 2>/dev/null || echo 0)
+[ "$CUR" -lt "$LAST" ] && LAST=0
+echo "$CUR" > "$OFFSET"
+
+BYTES=$((CUR - LAST))
+if [ "$BYTES" -le 0 ]; then
+    echo "$TS host=$HOST count=0 bytes=0 note=veri-yok" >> "$OUT"
+    exit 0
+fi
+
+tail -c "+$((LAST+1))" "$SRC" 2>/dev/null | head -c 50000000 > "$CHUNK"
+COUNT=$(wc -l < "$CHUNK")
+[ "$COUNT" -eq 0 ] && exit 0
+
+# ---------------------------------------------------------- govdeyi ayikla
+# satir bicimi: <zaman> src=<gonderen> <ham mesaj>
+# zaman ve gonderen alanini atip yalnizca ham mesajla calisiyoruz
+sed -e 's/^[^ ]* //' -e 's/^src=[0-9.]* //' "$CHUNK" > "$CHUNK.body"
+
+# gonderen adresi - bilgi amacli, siniflandirmada KULLANILMIYOR
+SENDER_UNIQ=$(grep -ao 'src=[0-9.]\+' "$CHUNK" | sort -u | wc -l)
+
+# govdedeki benzersiz IPv4 adresleri - asil cesitlilik sinyali
+SRC_UNIQ=$(grep -aoE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$CHUNK.body" \
+           | sort -u | wc -l)
+SRC_RATIO=$(( SRC_UNIQ * 100 / COUNT ))
+
+# sablon cesitliligi: sayilar maskelenir, SEQ=1 ile SEQ=999 ayni sablon olur
+sed -e 's/[0-9]\+/#/g' "$CHUNK.body" | sort | uniq -c | sort -rn > "$CHUNK.tpl"
+TPL_DISTINCT=$(wc -l < "$CHUNK.tpl")
+TPL_TOP=$(head -1 "$CHUNK.tpl" | awk '{print $1}')
+TPL_TOP_PCT=$(( TPL_TOP * 100 / COUNT ))
+AVG_LEN=$(( BYTES / COUNT ))
+
+# ---------------------------------------------------------- temel cizgi
+MEDIAN=$(sort -n "$HIST" | awk '{a[NR]=$1} END{if(NR==0){print 0}else if(NR%2){print a[(NR+1)/2]}else{print int((a[NR/2]+a[NR/2+1])/2)}}')
+SAMPLES=$(wc -l < "$HIST")
+
+echo "$COUNT" >> "$HIST"
+tail -n "$HIST_LEN" "$HIST" > "$HIST.tmp" && mv "$HIST.tmp" "$HIST"
+
+RATIO="-"
+[ "$MEDIAN" -gt 0 ] && RATIO=$(( COUNT * 100 / MEDIAN ))
+
+echo "$TS host=$HOST count=$COUNT bytes=$BYTES avg_len=$AVG_LEN sender_uniq=$SENDER_UNIQ src_uniq=$SRC_UNIQ src_ratio_pct=$SRC_RATIO tpl_distinct=$TPL_DISTINCT tpl_top_pct=$TPL_TOP_PCT median=$MEDIAN ratio_pct=$RATIO samples=$SAMPLES" >> "$OUT"
+
+# ---------------------------------------------------------- anomali
+[ "$SAMPLES" -lt 3 ]        && exit 0
+[ "$COUNT" -lt "$MIN_COUNT" ] && exit 0
+[ "$MEDIAN" -le 0 ]         && exit 0
+[ "$COUNT" -le $((MEDIAN * SPIKE_FACTOR)) ] && exit 0
+
+# --- siniflandirma ---
+# Sira onemli: kaynak cesitliligi once bakilir. Tek sablonlu ama cok
+# kaynakli trafik (tarama, dagitik saldiri) v1'de "ariza" sayiliyordu.
+if [ "$SRC_UNIQ" -ge "$SRC_LIMIT" ]; then
+    SINIF="saldiri-benzeri ($SRC_UNIQ farkli kaynak adres)"
+    SEV=KRITIK
+elif [ "$TPL_DISTINCT" -gt 5 ] && [ "$TPL_TOP_PCT" -lt "$REPEAT_LIMIT" ]; then
+    SINIF="saldiri-benzeri (cesitli icerik, baskin sablon yok)"
+    SEV=KRITIK
+elif [ "$TPL_TOP_PCT" -ge "$REPEAT_LIMIT" ] && [ "$SRC_UNIQ" -lt "$SRC_LIMIT" ]; then
+    SINIF="ariza-benzeri (tekrarlayan sablon, dar kaynak kumesi)"
+    SEV=ORTA
+else
+    SINIF="siniflandirilamadi - elle inceleme"
+    SEV=KRITIK
+fi
+
+alarm "$SEV" volume_spike \
+  "hacim patlamasi: $COUNT kayit (medyan $MEDIAN, %$RATIO) src_uniq=$SRC_UNIQ (%$SRC_RATIO) tpl_distinct=$TPL_DISTINCT tpl_top=%$TPL_TOP_PCT -> $SINIF"
+
+exit 0

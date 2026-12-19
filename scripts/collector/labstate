@@ -1,0 +1,9 @@
+#!/bin/bash
+# labstate - her kosudan once on kosul kontrolu
+# Normal: rsyslog active, udp/tcp 514 = 2 (IPv4 + IPv6), VIP yalnizca MASTER'da, log 0 byte
+echo "host    : $(hostname)"
+echo "rsyslog : $(systemctl is-active rsyslog)"
+echo "udp 514 : $(ss -lun 'sport = :514' | grep -c ':514')"
+echo "tcp 514 : $(ss -lnt 'sport = :514' | grep -c ':514')"
+ip -brief addr show eth1 | grep -q '10.10.10.50' && echo "VIP     : BURADA" || echo "VIP     : yok"
+echo "log     : $(stat -c %s /var/log/lab/received.log 2>/dev/null || echo '-') byte"

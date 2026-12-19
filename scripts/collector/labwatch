@@ -1,0 +1,214 @@
+#!/bin/bash
+# labwatch - syslog collector saglik denetimi ve kosullu otomatik mudahale
+#
+# Tasarim ilkesi:
+#   - ALARM her arizada uretilir
+#   - AKSIYON yalnizca yeniden baslatmanin cozebilecegi arizalarda alinir
+#   - Yeniden baslatmanin cozemeyecegi bir kosul varsa aksiyon BLOKE edilir,
+#     alarm KRITIK seviyeye cikar (arizayi maskelememek icin)
+#   - Flap korumasi: pencere icinde N restarttan sonra mudahale durur
+#
+# Ayarlar: /etc/default/labwatch
+# Durum  : /var/lib/labwatch/
+# Log    : /var/log/lab/labwatch.log  (rsyslog'dan bagimsiz)
+
+set -uo pipefail
+
+# ---------------------------------------------------------------- ayarlar
+[ -r /etc/default/labwatch ] && . /etc/default/labwatch
+
+PEER="${LABWATCH_PEER:-}"              # komsu node IP (alarm kopyasi icin)
+DRYRUN="${LABWATCH_DRYRUN:-1}"         # 1 = aksiyon alma, sadece raporla
+MAX_RESTARTS="${LABWATCH_MAX_RESTARTS:-3}"
+WINDOW="${LABWATCH_WINDOW:-3600}"      # saniye
+DISK_LIMIT="${LABWATCH_DISK_LIMIT:-90}"  # yuzde
+CERT_DAYS="${LABWATCH_CERT_DAYS:-7}"
+
+LOGDIR=/var/log/lab
+LOGFILE=$LOGDIR/labwatch.log
+STATE_DIR=/var/lib/labwatch
+RESTART_LOG=$STATE_DIR/restarts
+RECEIVED=$LOGDIR/received.log
+CERTDIR=/etc/rsyslog.d/tls
+
+mkdir -p "$STATE_DIR" "$LOGDIR"
+touch "$RESTART_LOG"
+
+HOST=$(hostname)
+NOW=$(date +%s)
+TS=$(date --iso-8601=seconds)
+
+BLOCK=0          # yeniden baslatmanin cozemeyecegi bir kosul var mi
+NEED_RESTART=0   # rsyslog yeniden baslatilmali mi
+NEED_KA=0        # keepalived yeniden baslatilmali mi
+FINDINGS=0
+
+# ---------------------------------------------------------------- alarm
+alarm() {   # alarm <KRITIK|ORTA|BILGI> <kod> <mesaj>
+    local sev="$1" code="$2" msg="$3"
+    local line="$TS host=$HOST sev=$sev code=$code msg=\"$msg\""
+    echo "$line" >> "$LOGFILE"
+    [ "$sev" = "BILGI" ] || FINDINGS=$((FINDINGS+1))
+
+    # journald: rsyslog olu olsa bile calisir
+    case "$sev" in
+        KRITIK) logger -t labwatch -p daemon.err     "$line" ;;
+        ORTA)   logger -t labwatch -p daemon.warning "$line" ;;
+        *)      logger -t labwatch -p daemon.info    "$line" ;;
+    esac
+
+    # komsuya kopya: kendi collector'imiz olu olabilir.
+    # VIP'e degil komsunun kendi IP'sine gonderiyoruz - VIP bizde olabilir.
+    if [ -n "$PEER" ] && [ "$sev" != "BILGI" ]; then
+        (echo "<27>labwatch: $line" > "/dev/udp/$PEER/514") 2>/dev/null || true
+    fi
+}
+
+recent_restarts() {
+    awk -v now="$NOW" -v w="$WINDOW" '$1+0 > now-w' "$RESTART_LOG" 2>/dev/null | wc -l
+}
+
+port_up() {   # port_up <udp|tcp> <port>
+    case "$1" in
+        udp) ss -lun "sport = :$2" 2>/dev/null | grep -q ":$2" ;;
+        tcp) ss -lnt "sport = :$2" 2>/dev/null | grep -q ":$2" ;;
+    esac
+}
+
+# ================================================================
+# 1. ENGELLEYICI KONTROLLER - restart bunlari cozmez
+# ================================================================
+
+# 1.1 disk doluluk
+USE=$(df --output=pcent "$LOGDIR" 2>/dev/null | tail -1 | tr -dc '0-9')
+if [ -n "${USE:-}" ] && [ "$USE" -ge "$DISK_LIMIT" ]; then
+    alarm KRITIK disk_full "$LOGDIR doluluk %$USE (esik %$DISK_LIMIT) - yer acilmadan yazamaz"
+    BLOCK=1
+fi
+
+# 1.2 config gecerliligi
+if ! rsyslogd -N1 >/dev/null 2>&1; then
+    alarm KRITIK config_invalid "rsyslogd -N1 basarisiz - hatali config ile acilmaz"
+    BLOCK=1
+fi
+
+# 1.3 log dosyasi sahipligi  (omfile suspended'in en sik sebebi)
+if [ -e "$RECEIVED" ]; then
+    OWNER=$(stat -c '%U' "$RECEIVED" 2>/dev/null)
+    if [ "$OWNER" != "syslog" ]; then
+        alarm KRITIK log_owner "received.log sahibi '$OWNER', 'syslog' olmali - omfile yazamaz"
+        BLOCK=1
+    fi
+fi
+
+# 1.4 AppArmor reddi
+if dmesg --since '-5min' 2>/dev/null | grep -q 'apparmor="DENIED".*rsyslogd'; then
+    DENIED=$(dmesg --since '-5min' 2>/dev/null | grep 'apparmor="DENIED".*rsyslogd' \
+             | tail -1 | grep -o 'name="[^"]*"' | head -1)
+    alarm KRITIK apparmor "rsyslogd icin AppArmor DENIED: ${DENIED:-bilinmiyor}"
+    BLOCK=1
+fi
+
+# 1.5 sertifika suresi
+if [ -d "$CERTDIR" ]; then
+    for f in "$CERTDIR"/*.crt; do
+        [ -e "$f" ] || continue
+        if ! openssl x509 -in "$f" -noout -checkend $((CERT_DAYS*86400)) >/dev/null 2>&1; then
+            alarm KRITIK cert_expiring "$(basename "$f") $CERT_DAYS gun icinde doluyor veya okunamiyor"
+            BLOCK=1
+        fi
+    done
+fi
+
+# ================================================================
+# 2. SAGLIK KONTROLLERI - restart ile cozulebilir
+# ================================================================
+
+if [ "$(systemctl is-active rsyslog 2>/dev/null)" != "active" ]; then
+    alarm ORTA svc_down "rsyslog aktif degil"
+    NEED_RESTART=1
+fi
+
+for spec in "udp 514" "tcp 514" "tcp 6514"; do
+    set -- $spec
+    if ! port_up "$1" "$2"; then
+        alarm ORTA port_down "$1/$2 dinlenmiyor"
+        NEED_RESTART=1
+    fi
+done
+
+if journalctl -u rsyslog --since '-2min' --no-pager 2>/dev/null | grep -q 'suspended'; then
+    alarm ORTA omfile_suspended "son 2 dk icinde omfile askiya alinmis"
+    NEED_RESTART=1
+fi
+
+if [ "$(systemctl is-active keepalived 2>/dev/null)" != "active" ]; then
+    alarm ORTA keepalived_down "keepalived aktif degil - failover yetenegi yok"
+    NEED_KA=1
+fi
+
+# ================================================================
+# 3. YEDEK DURUMU - aksiyon yok, sadece bilgilendirme
+# ================================================================
+
+if [ -n "$PEER" ]; then
+    if ! timeout 2 bash -c "</dev/tcp/$PEER/514" 2>/dev/null; then
+        alarm ORTA peer_unreachable "komsu $PEER 514/tcp yanit vermiyor - yedeksiz calisiliyor"
+    fi
+fi
+
+if ip -brief addr show eth1 2>/dev/null | grep -q '10.10.10.50'; then
+    VIPSTATE=aktif
+else
+    VIPSTATE=yedek
+fi
+
+# ================================================================
+# 4. AKSIYON
+# ================================================================
+
+if [ "$BLOCK" = "1" ] && { [ "$NEED_RESTART" = "1" ] || [ "$NEED_KA" = "1" ]; }; then
+    alarm KRITIK action_blocked "ariza var fakat engelleyici kosul mevcut - otomatik mudahale YAPILMADI"
+
+elif [ "$NEED_RESTART" = "1" ] || [ "$NEED_KA" = "1" ]; then
+    R=$(recent_restarts)
+    if [ "$R" -ge "$MAX_RESTARTS" ]; then
+        alarm KRITIK flapping "son $((WINDOW/60)) dk icinde $R mudahale - otomatik mudahale DURDURULDU, elle inceleme gerekli"
+    elif [ "$DRYRUN" = "1" ]; then
+        alarm ORTA dryrun "DRYRUN=1 - mudahale edilmedi (rsyslog=$NEED_RESTART keepalived=$NEED_KA)"
+    else
+        echo "$NOW" >> "$RESTART_LOG"
+
+        if [ "$NEED_RESTART" = "1" ]; then
+            systemctl start syslog.socket >/dev/null 2>&1
+            systemctl restart rsyslog.service >/dev/null 2>&1
+            sleep 3
+            if [ "$(systemctl is-active rsyslog)" = "active" ] \
+               && port_up udp 514 && port_up tcp 514 && port_up tcp 6514; then
+                alarm ORTA restart_ok "rsyslog yeniden baslatildi ve portlar acildi ($((R+1)). mudahale)"
+            else
+                alarm KRITIK restart_failed "rsyslog yeniden baslatildi fakat saglikli degil"
+            fi
+        fi
+
+        if [ "$NEED_KA" = "1" ]; then
+            systemctl restart keepalived >/dev/null 2>&1
+            sleep 3
+            if [ "$(systemctl is-active keepalived)" = "active" ]; then
+                alarm ORTA restart_ok "keepalived yeniden baslatildi"
+            else
+                alarm KRITIK restart_failed "keepalived yeniden baslatilamadi"
+            fi
+        fi
+    fi
+fi
+
+# ================================================================
+# 5. OZET
+# ================================================================
+
+if [ "$FINDINGS" = "0" ]; then
+    echo "$TS host=$HOST sev=BILGI code=ok msg=\"saglikli, rol=$VIPSTATE\"" >> "$LOGFILE"
+    exit 0
+fi
+exit 1

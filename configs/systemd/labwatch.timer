@@ -1,0 +1,8 @@
+[Unit]
+Description=labwatch her 30 saniyede
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

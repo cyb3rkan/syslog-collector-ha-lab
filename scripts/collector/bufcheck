@@ -1,0 +1,8 @@
+#!/bin/bash
+# bufcheck - sert kapatmadan sonra diske yazilmis son mesaji gosterir (fsync olcumu)
+F=/var/log/lab/received.log
+LAST=$(grep -a -o 'SEQ=[0-9]\+' "$F" | cut -d= -f2 | sort -n | tail -1)
+LASTTS=$(grep -a "SEQ=$LAST " "$F" | tail -1 | grep -o 'TS=[0-9:.]*' | cut -d= -f2)
+echo "son yazilan SEQ : $LAST"
+echo "son yazilan TS  : $LASTTS"
+echo "toplam satir    : $(grep -a -c 'SEQ=' "$F")"

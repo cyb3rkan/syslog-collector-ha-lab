@@ -1,0 +1,13 @@
+#!/bin/bash
+# seqcheck - log dosyasindaki SEQ numaralarindan kayip hesabi
+# Kullanim: seqcheck [dosya]   (varsayilan /var/log/lab/received.log)
+F=${1:-/var/log/lab/received.log}
+[ -s "$F" ] || { echo "Dosya bos veya yok: $F"; exit 1; }
+grep -a -o 'SEQ=[0-9]\+' "$F" | cut -d= -f2 | sort -n > /tmp/seq.txt
+echo "Toplam satir : $(wc -l < "$F")"
+echo "Benzersiz SEQ: $(sort -u /tmp/seq.txt | wc -l)"
+echo "Ilk / Son    : $(head -1 /tmp/seq.txt) / $(tail -1 /tmp/seq.txt)"
+echo "Ilk varis    : $(head -1 "$F" | cut -d' ' -f1)"
+echo "Son varis    : $(tail -1 "$F" | cut -d' ' -f1)"
+echo "--- Bosluklar ---"
+sort -un /tmp/seq.txt | awk 'NR>1 && $1!=p+1 {print "  eksik "p+1"-"$1-1" ("$1-p-1" mesaj)"} {p=$1} END{if(NR==0)print "  (veri yok)"}'

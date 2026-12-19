@@ -1,0 +1,5 @@
+[Unit]
+Description=Collector saglik denetimi
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/labwatch
