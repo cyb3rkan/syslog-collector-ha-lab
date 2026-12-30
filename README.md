@@ -187,3 +187,7 @@ Sonra her node'da `seqcheck` ile alınan SEQ aralığını ve boşlukları okuyu
 - Split-brain tespiti ve node'lar arası saat sapması kontrolü yok (labda col-B saati 64 dk kaydı, `timedatectl` "synchronized: yes" gösterdi).
 - `labmetrics` deneysel; v2 sınıflandırması doğrulanmadı.
 - Azure Arc / AMA / Sentinel entegrasyonu bu reponun kapsamında değil.
+
+## Lisans
+
+[MIT](LICENSE)
